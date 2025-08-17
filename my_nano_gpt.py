@@ -6,6 +6,36 @@ from torch.nn import functional as F
 import time
 
 # -----------------------------------------------------------------------------
+import tiktoken
+
+class DataLoaderLite:
+    def __init__(self, B, T):
+        self.B = B
+        self.T = T
+
+        with open('input.txt', 'r', encoding='utf-8') as f:
+            text = f.read()
+        enc = tiktoken.get_encoding("gpt2")
+        tokens = enc.encode(text)
+        self.tokens = torch.tensor(tokens, dtype=torch.long)
+        print(f"loaded {len(tokens)} tokens from input.txt")
+        print(f"1 epoch = {len(tokens) // (B * T)} batches of size ({B}, {T})")
+
+        # state
+        self.current_position = 0
+    
+    def next_batch(self):
+        # generate a small batch of data of inputs x and targets y
+        B, T = self.B, self.T
+        buf = self.tokens[self.current_position : self.current_position + B * T + 1]
+        x = buf[:-1].view(B, T)
+        y = buf[1:].view(B, T)
+        # advance current position
+        self.current_position += B * T
+        if self.current_position + B * T + 1 >= len(self.tokens):
+            self.current_position = 0 # wrap around
+        return x, y
+
 
 class CausalSelfAttention(nn.Module):
 
@@ -187,36 +217,48 @@ class GPT(nn.Module):
 
         return model
     
-import tiktoken
-
-class DataLoaderLite:
-    def __init__(self, B, T):
-        self.B = B
-        self.T = T
-
-        with open('input.txt', 'r', encoding='utf-8') as f:
-            text = f.read()
-        enc = tiktoken.get_encoding("gpt2")
-        tokens = enc.encode(text)
-        self.tokens = torch.tensor(tokens, dtype=torch.long)
-        print(f"loaded {len(tokens)} tokens from input.txt")
-        print(f"1 epoch = {len(tokens) // (B * T)} batches of size ({B}, {T})")
-
-        # state
-        self.current_position = 0
+    def configure_optimizers(self, weight_decay, learning_rate, device_type):
+        # start with all of the candidate parameters (that require grad)
+        param_dict = {pn: p for pn, p in self.named_parameters()}
+        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+        # create optim groups. Any parameters that is 2D will be weight decayed, otherwise no.
+        # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
+        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+        optim_groups = [
+            {'params': decay_params, 'weight_decay': weight_decay},
+            {'params': nodecay_params, 'weight_decay': 0.0}
+        ]
+        num_decay_params = sum(p.numel() for p in decay_params)
+        num_nodecay_params = sum(p.numel() for p in nodecay_params)
     
-    def next_batch(self):
-        # generate a small batch of data of inputs x and targets y
-        B, T = self.B, self.T
-        buf = self.tokens[self.current_position : self.current_position + B * T + 1]
-        x = buf[:-1].view(B, T)
-        y = buf[1:].view(B, T)
-        # advance current position
-        self.current_position += B * T
-        if self.current_position + B * T + 1 >= len(self.tokens):
-            self.current_position = 0 # wrap around
-        return x, y
+        print(f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} parameters")
+        print(f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} parameters")
+        # Create AdamW optimizer and use the fused version if it is available
+        import inspect
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and device_type == "cuda"
+    
+        print(f"using fused AdamW: {use_fused}")
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+        return optimizer
 
+max_lr = 6e-4
+min_lr = max_lr * 0.1
+warmup_iters = 10
+max_iters = 50
+def get_lr(it):
+    # 1) linear warmup for warmup_iters steps
+    # 2) cosine decay down to min_lr over remaining steps
+    if it < warmup_iters:
+        return max_lr * it / warmup_iters
+    if it >= max_iters:
+        return min_lr
+
+    decay_ratio = (it - warmup_iters) / (max_iters - warmup_iters)
+    assert 0 <= decay_ratio <= 1.0
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # cosine decay
+    return min_lr + coeff * (max_lr - min_lr)
 # -----------------------------------------------------------------------------
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"using device: {device}")
@@ -231,7 +273,8 @@ model.to(device)
 model = torch.compile(model)
 
 # optimize
-optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+# optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, eps=1e-8)
+optimizer = model.configure_optimizers(weight_decay=1e-1, learning_rate=6e-4, device_type=device)
 for iter in range(50):
     t0 = time.time()
     x, y = train_loader.next_batch() # a single batch of data of shape (B, T)
@@ -240,12 +283,17 @@ for iter in range(50):
     with torch.autocast(device_type=device, dtype=torch.bfloat16):
         logits, loss = model(x, y)
     loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    # determine and set the learning rate for this iteration
+    lr = get_lr(iter)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
     optimizer.step()
     torch.cuda.synchronize()
     t1 = time.time()
     dt = (t1 - t0) * 1000  # milliseconds
     tokens_per_sec = (x.numel()) / (t1 - t0)
-    print(f"iter {iter}: loss {loss.item():.4f} (time per batch: {dt:.2f} ms), tokens/sec: {tokens_per_sec:.2f}")
+    print(f"iter {iter}: loss {loss.item():.4f} (time per batch: {dt:.2f} ms) | lr:{lr:.4f} | norm: {norm:.4f} | tokens/sec: {tokens_per_sec:.2f}")
 
 
 import sys; sys.exit(0)

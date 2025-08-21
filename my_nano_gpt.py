@@ -35,16 +35,23 @@ class DataLoaderLite:
         
     def reset(self):
         # Reset the available shards list when all shards have been used
-        self.available_shards = list(range(len(self.shards)))
+        if 'train' in self.shards[0]:  # training set
+            self.available_shards = list(range(len(self.shards)))  # use all shards
+        else:  # validation set
+            self.available_shards = [0]  # only use shard 0 for validation
         # Randomly select initial shard
         self.current_shard = self._get_random_shard()
+        print(f"switching to shard {self.current_shard} for next batch")
         self.tokens = load_tokens(self.shards[self.current_shard])
         self.current_position = self.B * self.T
     
     def _get_random_shard(self):
         # If we've used all shards, reset the available shards list
         if not self.available_shards:
-            self.available_shards = list(range(len(self.shards)))
+            if 'train' in self.shards[0]:  # training set
+                self.available_shards = list(range(len(self.shards)))  # use all shards
+            else:  # validation set
+                self.available_shards = [0]  # only use shard 0 for validation
         
         # Randomly select and remove a shard index from available shards
         idx = torch.randint(len(self.available_shards), (1,)).item()
@@ -61,6 +68,7 @@ class DataLoaderLite:
         self.current_position += B * T
         if self.current_position + B * T + 1 >= len(self.tokens):
             self.current_shard = self._get_random_shard()
+            print(f"switching to shard {self.current_shard} for next batch")
             self.tokens = load_tokens(self.shards[self.current_shard])
             self.current_position = 0 # wrap around
         return x, y
